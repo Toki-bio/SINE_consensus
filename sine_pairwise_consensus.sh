@@ -57,8 +57,8 @@ BOOT_SUBSAMPLE=100
 BOOT_MAX_ITERS=50
 BOOT_STABILITY=0.01
 BOOT_MIN_ITERS=5
-BOOT_MAX_GAP=50
-BOOT_MIN_COV=50
+BOOT_THRESH=50      # same rule and defaults as sine_consensus.sh (-t 50 -c 30)
+BOOT_MIN_COV=30
 ANCHOR_AFTER=3
 ANCHOR_MAX_PCT=50
 
@@ -132,10 +132,14 @@ replicate_fasta() {
     done
 }
 
-# -- Bootstrap consensus from alignment (gaps NOT in denominator) -----------
+# -- Bootstrap consensus from alignment -------------------------------------
+# Same rule as sine_consensus.sh and MSA-viewer (gaps IN the denominator):
+#   non_gap / nseq < min_cov             -> '-'
+#   best_base / nseq >= thresh           -> base (tie -> '-')
+#   otherwise                            -> '-'
 boot_consensus() {
     local ALN=$1 CONS=$2
-    awk -v max_gap_pct="$BOOT_MAX_GAP" -v min_cov="$BOOT_MIN_COV" '
+    awk -v thresh="$BOOT_THRESH" -v min_cov="$BOOT_MIN_COV" '
     /^>/ {
         if (seq != "") {
             nseq++
@@ -161,7 +165,7 @@ boot_consensus() {
                 total[i]++
             }
         }
-        max_gap_frac = max_gap_pct / 100.0
+        thr          = thresh / 100.0
         min_cov_frac = min_cov / 100.0
         printf ">consensus\n"
         for (i = 1; i <= maxcol; i++) {
@@ -169,7 +173,6 @@ boot_consensus() {
             gap    = (count[i, "-"] + 0) + (count[i, "."] + 0)
             nongap = total[i] - gap
             if (nongap < nseq * min_cov_frac) { printf "-"; continue }
-            if (nongap < total[i] * (1 - max_gap_frac)) { printf "-"; continue }
             best = ""; mx = 0; tie = 0
             split("A C G T", bases, " ")
             for (b = 1; b <= 4; b++) {
@@ -177,6 +180,7 @@ boot_consensus() {
                 if (ct > mx)             { mx = ct; best = bases[b]; tie = 0 }
                 else if (ct == mx && ct > 0) { tie = 1 }
             }
+            if (mx == 0 || mx / nseq < thr) { printf "-"; continue }
             printf (tie ? "-" : best)
         }
         print ""
@@ -222,7 +226,7 @@ else
     echo "=== Step 0: bootstrap consensus ===" > "$LOG"
     {
         echo "Input:  $INPUT_FASTA  ($SEQ_COUNT sequences)"
-        echo "Params: subsample=$BOOT_SUBSAMPLE  max_iters=$BOOT_MAX_ITERS  stability=$BOOT_STABILITY"
+        echo "Params: subsample=$BOOT_SUBSAMPLE  max_iters=$BOOT_MAX_ITERS  stability=$BOOT_STABILITY  threshold=$BOOT_THRESH%  min_cov=$BOOT_MIN_COV% (gaps in denominator)"
         if [ "$ANCHOR_AFTER" -gt 0 ]; then
             echo "Anchor: enabled (after $ANCHOR_AFTER iters, ramp to ${ANCHOR_MAX_PCT}% of subsample)"
         else
@@ -358,17 +362,17 @@ else
     done
     if [ "$MINI_N" -gt 0 ] && [ -s "$REFINE_PROJ" ]; then
         REFINE_CONS="$WORKDIR/boot_refined.fasta"
-        awk -v mgp="$BOOT_MAX_GAP" -v mc="$BOOT_MIN_COV" '
+        awk -v th="$BOOT_THRESH" -v mc="$BOOT_MIN_COV" '
         {nseq++;line=toupper($0);if(length(line)>maxcol)maxcol=length(line)
          for(i=1;i<=length(line);i++){c=substr(line,i,1);count[i,c]++;total[i]++}}
         END{printf ">consensus\n"
             for(i=1;i<=maxcol;i++){if(!total[i])continue
                 gap=(count[i,"-"]+0)+(count[i,"."]+0);nongap=total[i]-gap
                 if(nongap<nseq*(mc/100.0)){printf"-";continue}
-                if(nongap<total[i]*(1-mgp/100.0)){printf"-";continue}
                 best="";mx=0;tie=0;split("A C G T",b," ")
                 for(j=1;j<=4;j++){ct=count[i,b[j]]+0
                     if(ct>mx){mx=ct;best=b[j];tie=0}else if(ct==mx&&ct>0)tie=1}
+                if(mx==0||mx/nseq<th/100.0){printf"-";continue}
                 printf(tie?"-":best)}
             print""}' "$REFINE_PROJ" > "$REFINE_CONS"
         REFINE_LEN=$(grep -v '^>' "$REFINE_CONS" | tr -d '-' | tr -d '\n' | wc -c)

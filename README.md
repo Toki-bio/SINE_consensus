@@ -19,17 +19,21 @@ bash sine_consensus.sh [options] input.fasta
 | `-n SIZE` | 100 | Subsample size per iteration |
 | `-m ITERS` | 50 | Maximum iterations |
 | `-s THRESH` | 0.01 | Convergence threshold (Hamming distance) |
-| `-g PCT` | 50 | Max gap fraction per column to call a base |
-| `-c PCT` | 50 | Min non-gap coverage to call a base |
+| `-t PCT` | 50 | Base-call threshold: best base / ALL sequences ≥ t (gaps in denominator) |
+| `-c PCT` | 30 | Min coverage: non-gap / ALL sequences ≥ c to try a call |
+| `-a ITERS` | 3 | Anchor phase starts after this many iterations (`0` disables it) |
+| `-p PCT` | 50 | Anchor phase: max share of the subsample taken by copies of the best consensus so far |
 | `-k` | off | Keep intermediate files (trace, log) |
 
 **Output:**
 - `{name}_consensus.fasta` — ungapped consensus
+- With `-k`: `{name}_trace.aln.fasta` (mini-consensus of every iteration + final) and `{name}_consensus.log`
 
 **Algorithm:**
-- Gaps are **excluded** from the frequency denominator (only non-gap characters A/C/G/T compete)
-- Produces denser, longer consensuses than gap-in-denominator methods
-- If bootstrap does not converge: falls back to a simple consensus from 100 random copies using plurality ≥ 35% with gaps in denominator
+- Consensus rule is the same as MSA-viewer's (see [Consensus rule](#consensus-rule)): gaps are **in** the denominator, so ragged flank columns present in only part of the copies are trimmed by themselves
+- Minimum 5 iterations; stops when the change between rounds is below `-s`
+- Anchor phase (anti-oscillation): from iteration `-a`+1 on, a growing share of each subsample (up to `-p` %) is copies of the best consensus seen so far; anchored rounds are not added to the master set
+- If it does not converge within `-m` iterations, the output is the most stable consensus seen (lowest change), with a warning in the log
 
 ---
 
@@ -47,27 +51,31 @@ bash sine_pairwise_consensus.sh [options] input.fasta
 |------|---------|-------------|
 | `-r FILE` | — | Reference consensus FASTA (skip auto-generation) |
 | `-n SIZE` | 10000 | Max copies for pairwise step |
-| `-t PCT` | 50 | Base-call frequency threshold (gaps in denominator) |
-| `-c PCT` | 30 | Min non-gap coverage to attempt a call |
+| `-t PCT` | 30 | Base-call frequency threshold of the pairwise call (gaps in denominator) |
+| `-c PCT` | 10 | Min non-gap coverage of the pairwise call |
 | `-j JOBS` | 4 | Parallel alignment jobs |
 | `-N SIZE` | 100 | Bootstrap subsample size (Step 0) |
 | `-M ITERS` | 50 | Max bootstrap iterations (Step 0) |
 | `-S THRESH` | 0.01 | Bootstrap convergence threshold (Step 0) |
+| `-A ITERS` | 3 | Step 0 anchor phase starts after this many iterations (`0` disables it) |
+| `-P PCT` | 50 | Step 0 anchor phase: max anchor share of the subsample |
 | `-k` | off | Keep intermediate files (freq table, insertions, log) |
+
+Step 0 calls its consensus with the same rule and fixed thresholds as `sine_consensus.sh` (50 % / 30 %); `-t`/`-c` apply only to the pairwise call.
 
 **Output:**
 - `{name}_pw_consensus.fasta` — ungapped consensus
 - With `-k`: frequency table, insertion hotspot map, log, reference
 
 **Steps:**
-1. **Step 0** — Auto-generate reference via bootstrap consensus (same algorithm as `sine_consensus.sh`), or use `-r` to provide one
+1. **Step 0** — Auto-generate reference via bootstrap consensus (same algorithm and consensus rule as `sine_consensus.sh`), then a refinement: every non-anchored mini-consensus is aligned pairwise to the converged consensus and called again; the refined version is kept if it is not shorter. Or use `-r` to provide a reference
 2. **Step 1** — Pairwise MAFFT alignment of each copy to the reference (`--op 5`)
 3. **Step 2** — Project each aligned copy onto reference coordinates
 4. **Step 3** — Count per-position frequencies, call consensus (gaps in denominator)
 5. **Step 4** — Insertion hotspot analysis
 6. **Step 5** — Output
 
-If bootstrap (Step 0) does not converge: falls back to a simple consensus from 100 random copies using plurality ≥ 35% with gaps in denominator, and skips the pairwise phase.
+If Step 0 does not converge, the most stable consensus seen is used as the reference. Only if that is shorter than 10 bp is it replaced by a fallback: min(100, all) random copies, MAFFT, plurality ≥ 35 % with gaps in the denominator, min coverage 30 %. The pairwise steps always run.
 
 ---
 
@@ -81,14 +89,19 @@ If bootstrap (Step 0) does not converge: falls back to a simple consensus from 1
 | **Diverged or fragmented copies** | `sine_pairwise_consensus.sh` | High gap-opening penalty (`--op 5`) prevents spurious gap insertions in diverged copies |
 | **Subfamily splitting** | `sine_consensus.sh` per subfamily | Run separately on each cluster of copies after subfamily assignment |
 
-## Consensus algorithms
+## Consensus rule
 
-### Bootstrap consensus (both scripts, Step 0 / main loop)
+One rule everywhere, the same as MSA-viewer's consensus line (threshold 50 %, min coverage 30 % by default there too). For each alignment column, with `n` = number of sequences:
 
-- Per alignment column, count bases among **non-gap** characters only
-- Plurality base wins; ties produce `N`
-- Column emits gap if gap fraction exceeds threshold or coverage is below minimum
-- **Gaps excluded from denominator** — this produces longer, denser consensuses
+1. `non_gap / n < min_cov` → `-`
+2. `best_base / n ≥ threshold` → that base (**gaps in the denominator**); a tie between bases → `-`
+3. otherwise → `-`
+
+Because gaps count in the denominator, flank columns that only some copies reach score low and drop out of the consensus by themselves.
+
+### Bootstrap consensus (`sine_consensus.sh`, and Step 0 of `sine_pairwise_consensus.sh`)
+
+- The rule above at 50 % / 30 % (`-t`/`-c` in `sine_consensus.sh`; fixed in Step 0)
 
 ### Pairwise consensus (sine_pairwise_consensus.sh, Steps 3–5)
 
@@ -97,12 +110,12 @@ If bootstrap (Step 0) does not converge: falls back to a simple consensus from 1
 - This is stricter and trims positions where many copies have deletions
 - Insertion hotspots (positions where copies have insertions relative to the reference) are tracked separately
 
-### Fallback consensus (both scripts, on non-convergence)
+### Fallback consensus (`sine_pairwise_consensus.sh` Step 0 only)
 
-- Triggered when bootstrap does not converge within max iterations
+- Triggered only when the Step 0 reference is shorter than 10 bp
 - Takes min(100, total copies) random copies
-- Aligns with MAFFT, calls consensus with **plurality ≥ 35%** and **gaps in denominator** (min coverage 30%)
-- Exits with code 0 and a warning message
+- Aligns with MAFFT, calls consensus with **plurality ≥ 35%** and **gaps in denominator** (min coverage 30%); a tie gives `N`
+- `sine_consensus.sh` has no fallback: on non-convergence it outputs the most stable consensus seen
 
 ## Input format
 
@@ -134,7 +147,6 @@ bash sine_pairwise_consensus.sh -j 8 -k copies.fasta
 bash sine_pairwise_consensus.sh -r reference.fa -t 35 copies.fasta
 # → copies_pw_consensus.fasta
 
-# Bootstrap with aggressive flank trimming
-bash sine_consensus.sh -c 70 -g 30 copies.fasta
-# → shorter but higher-confidence consensus
+# Bootstrap with stricter calls (shorter, higher-confidence consensus)
+bash sine_consensus.sh -t 70 -c 30 copies.fasta
 ```
