@@ -7,9 +7,9 @@
 #   -n SIZE    Subsample size per iteration (default: 100)
 #   -m ITERS   Maximum iterations (default: 50)
 #   -s THRESH  Convergence threshold for Hamming distance (default: 0.01)
-#   -t PCT     Frequency threshold 0-100: base_count/total_seqs >= t to call (default: 50)
-#              Gaps are in the denominator — this is what suppresses ragged flanks.
-#   -c PCT     Min coverage 0-100: non_gap/total_seqs >= c to even try calling (default: 30)
+#   -t PCT     Capital-letter threshold 0-100: top_base/total_seqs >= t -> capital (default: 50)
+#   -c PCT     Lowercase threshold 0-100: c < top_base/total_seqs < t -> lowercase; <= c -> gap (default: 30)
+#              Gaps are in the denominator for both — this is what suppresses ragged flanks.
 #   -a ITERS   Anchor phase: activate after this many iters without convergence (default: 0 = off)
 #              Off by default: at 50 % anchors the anchors alone reach the 50 % call threshold, so the round reproduces the best consensus and "converges" by construction. Use -p below the threshold if enabled.
 #   -p PCT     Anchor phase: max anchor fraction of subsample, 0-100 (default: 50)
@@ -17,13 +17,20 @@
 #   -k         Keep intermediate files (trace alignment, log)
 #   -h         Show this help
 #
-# Consensus algorithm (matches Toki-bio MSA-viewer exactly):
-#   For each alignment column:
-#     1. non_gap_count / nseq < min_cov  → '-'
-#     2. best_base_count / nseq >= threshold  → call base  (gaps IN denominator)
-#     3. Otherwise → '-'
-#   Using gaps in the denominator is critical: flank columns present in only
-#   20-30% of sequences score 0.2-0.3 frequency and are silently trimmed.
+# Consensus algorithm (rule A, owner 2026-12-03), per alignment column, f = top_base_count / nseq
+# (gaps IN the denominator):
+#     1. f >= t      → the base in capitals
+#     2. c < f < t   → the base in lowercase (weak: e.g. decayed CpG sites, ends cut in many copies)
+#     3. f <= c      → '-'
+#     A tie between top bases → IUPAC code of the tied bases (capital or lowercase by 1-2).
+#   Before 2026-12-03 rule 2 wrote '-', which deleted every real position whose bases split below 50 %
+#   (decayed CpG sites lost both letters; see SINE_discriminator ACAR_PEEL_LOG.md, steps 6-8).
+#   Flank columns present in only 20-30% of sequences still score <= 0.3 and are trimmed.
+#
+# Master step: the mini-consensuses are aligned with mafft --preservecase and voted on column by column:
+#   one vote per mini, an IUPAC letter splits its vote equally among its bases, the same thresholds on
+#   f = top_base_votes / n_minis, and the letter is lowercase if f < t or if most minis voting for it
+#   have it in lowercase (case kept in the vote).
 #
 # Anchor phase (anti-oscillation):
 #   If convergence is not achieved within -a iterations, the anchor phase
@@ -120,58 +127,65 @@ replicate_fasta() {
     done
 }
 
-# .. Consensus from alignment (MSA-viewer algorithm) ........................
+# .. Consensus of an alignment of copies (rule A) ...........................
+# f = top base count / all sequences; f >= CONS_THRESH -> capital; MIN_COVERAGE < f < CONS_THRESH ->
+# lowercase; f <= MIN_COVERAGE -> '-'; tie -> IUPAC code of the tied bases (case by the same rule).
 compute_consensus() {
     local ALN=$1 CONS=$2
-    awk -v thresh="$CONS_THRESH" -v min_cov="$MIN_COVERAGE" '
-    /^>/ {
-        if (seq != "") {
-            nseq++
-            line = toupper(seq)
-            if (length(line) > maxcol) maxcol = length(line)
-            for (i = 1; i <= length(line); i++) {
-                c = substr(line, i, 1)
-                count[i][c]++
-            }
-        }
-        seq = ""; next
-    }
+    awk -v upper="$CONS_THRESH" -v lower="$MIN_COVERAGE" '
+    BEGIN { iu["AG"]="R"; iu["CT"]="Y"; iu["AC"]="M"; iu["GT"]="K"; iu["AT"]="W"; iu["CG"]="S";
+            iu["ACG"]="V"; iu["ACT"]="H"; iu["AGT"]="D"; iu["CGT"]="B"; iu["ACGT"]="N" }
+    function add(sq,   i, line) { nseq++; line = toupper(sq); if (length(line) > maxcol) maxcol = length(line)
+        for (i = 1; i <= length(line); i++) count[i, substr(line, i, 1)]++ }
+    /^>/ { if (seq != "") add(seq); seq = ""; next }
     { seq = seq $0 }
     END {
-        if (seq != "") {
-            nseq++
-            line = toupper(seq)
-            if (length(line) > maxcol) maxcol = length(line)
-            for (i = 1; i <= length(line); i++) {
-                c = substr(line, i, 1)
-                count[i][c]++
-            }
-        }
-        thr = thresh / 100.0
-        cov = min_cov / 100.0
+        if (seq != "") add(seq)
         printf ">consensus\n"
+        split("A C G T", B, " ")
         for (i = 1; i <= maxcol; i++) {
-            gap    = (count[i]["-"] + 0) + (count[i]["."] + 0)
-            nongap = nseq - gap
-
-            if (nongap < nseq * cov) { printf "-"; continue }
-
-            split("A C G T", bases, " ")
-            best = "-"; mx = 0; tie = 0
-            for (b = 1; b <= 4; b++) {
-                base = bases[b]
-                c = count[i][base] + 0
-                if (c > mx)                  { mx = c; best = base; tie = 0 }
-                else if (c == mx && c > 0)   { tie = 1 }
-            }
-
-            if (mx == 0 || mx / nseq < thr) { printf "-"; continue }
-
-            printf (tie ? "-" : best)
+            mx = 0; for (b = 1; b <= 4; b++) if (count[i, B[b]] + 0 > mx) mx = count[i, B[b]] + 0
+            f = mx / nseq
+            if (mx == 0 || f <= lower / 100.0) { printf "-"; continue }
+            key = ""; for (b = 1; b <= 4; b++) if (count[i, B[b]] + 0 == mx) key = key B[b]
+            ch = (length(key) == 1) ? key : iu[key]
+            printf "%s", (f >= upper / 100.0) ? ch : tolower(ch)
         }
         print ""
-    }
-    ' "$ALN" > "$CONS"
+    }' "$ALN" > "$CONS"
+}
+
+# .. Consensus of the master alignment of mini-consensuses (case kept in the vote)
+# One vote per mini per column; an IUPAC letter splits its vote equally among its bases; the same
+# thresholds on f = top base votes / number of minis; tie -> IUPAC; the letter is lowercase if
+# f < CONS_THRESH or if most minis voting for it have it in lowercase.
+master_consensus() {
+    local ALN=$1 CONS=$2
+    awk -v upper="$CONS_THRESH" -v lower="$MIN_COVERAGE" '
+    BEGIN { iu["AG"]="R"; iu["CT"]="Y"; iu["AC"]="M"; iu["GT"]="K"; iu["AT"]="W"; iu["CG"]="S";
+            iu["ACG"]="V"; iu["ACT"]="H"; iu["AGT"]="D"; iu["CGT"]="B"; iu["ACGT"]="N"
+            for (k in iu) dec[iu[k]] = k; dec["A"]="A"; dec["C"]="C"; dec["G"]="G"; dec["T"]="T" }
+    function add(sq,   i, ch, up, bs, j) { nseq++; if (length(sq) > maxcol) maxcol = length(sq)
+        for (i = 1; i <= length(sq); i++) { ch = substr(sq, i, 1); up = toupper(ch); if (!(up in dec)) continue
+            bs = dec[up]; for (j = 1; j <= length(bs); j++) { v[i, substr(bs, j, 1)] += 1 / length(bs)
+                if (ch != up) lowv[i, substr(bs, j, 1)] += 1 / length(bs) } } }
+    /^>/ { if (seq != "") add(seq); seq = ""; next }
+    { seq = seq $0 }
+    END {
+        if (seq != "") add(seq)
+        printf ">consensus\n"; split("A C G T", B, " ")
+        for (i = 1; i <= maxcol; i++) {
+            mx = 0; for (b = 1; b <= 4; b++) if (v[i, B[b]] + 0 > mx + 1e-9) mx = v[i, B[b]] + 0
+            f = mx / nseq
+            if (mx == 0 || f <= lower / 100.0 + 1e-9) { printf "-"; continue }
+            key = ""; lw = 0; tot = 0
+            for (b = 1; b <= 4; b++) if (v[i, B[b]] + 0 > mx - 1e-9) { key = key B[b]; lw += lowv[i, B[b]] + 0; tot += v[i, B[b]] }
+            ch = (length(key) == 1) ? key : iu[key]
+            if (f < upper / 100.0 - 1e-9 || lw > tot / 2) ch = tolower(ch)
+            printf "%s", ch
+        }
+        print ""
+    }' "$ALN" > "$CONS"
 }
 
 # .. Change between two consensuses ........................................
@@ -214,13 +228,13 @@ ANCHOR_ENABLED=1
 {
     echo "=== sine_consensus.sh ==="
     echo "Input:  $INPUT_FASTA  ($SEQ_COUNT sequences)"
-    echo "Params: subsample=$SUBSAMPLE_SIZE  max_iters=$MAX_ITERS  threshold=$CONS_THRESH%  min_cov=$MIN_COVERAGE%  stability=$STABILITY_THRESH"
+    echo "Params: subsample=$SUBSAMPLE_SIZE  max_iters=$MAX_ITERS  capital>=$CONS_THRESH%  lowercase>$MIN_COVERAGE%  stability=$STABILITY_THRESH"
     if [ "$ANCHOR_ENABLED" -eq 1 ]; then
         echo "Anchor: enabled (after $ANCHOR_AFTER iters, ramp to ${ANCHOR_MAX_PCT}% of subsample)"
     else
         echo "Anchor: disabled"
     fi
-    echo "Algorithm: MSA-viewer (gaps in frequency denominator)"
+    echo "Algorithm: rule A (gaps in frequency denominator; weak letters lowercase; ties IUPAC; master keeps case)"
     echo "---"
 } > "$LOG"
 
@@ -294,8 +308,8 @@ for ITER in $(seq 2 "$MAX_ITERS"); do
         # master, and compare the master consensus with the previous one.
         cat "$WORKDIR/mini_${ITER}.fasta" >> "$MASTER_RAW"
         progress "Iter $ITER/$MAX_ITERS: aligning master..."
-        mafft --auto --quiet "$MASTER_RAW" > "$MASTER_ALN"
-        compute_consensus "$MASTER_ALN" "$CURR_CONS"
+        mafft --auto --preservecase --quiet "$MASTER_RAW" > "$MASTER_ALN"
+        master_consensus "$MASTER_ALN" "$CURR_CONS"
         CHANGE=$(approx_distance "$PREV_CONS" "$CURR_CONS")
     else
         # Anchored round: its mini-consensus is NOT added to the master (that
