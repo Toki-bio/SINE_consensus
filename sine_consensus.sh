@@ -174,24 +174,32 @@ compute_consensus() {
     ' "$ALN" > "$CONS"
 }
 
-# .. Hamming distance between two single-sequence FASTA files ..............
+# .. Change between two consensuses ........................................
+# The two consensuses come from different alignments, so their columns do not
+# correspond. Degap both, align them to each other (mafft), and count the
+# columns where they differ (substitution or indel) over the aligned length.
+# An empty consensus gives 1.
 approx_distance() {
+    local PAIR="$WORKDIR/dist_pair.fasta" PALN="$WORKDIR/dist_pair.aln.fasta"
+    awk 'FNR==1 { f++ } /^>/ { print ">s" f; next } { gsub(/[-.]/, ""); print toupper($0) }' \
+        "$1" "$2" > "$PAIR"
+    if ! awk '/^>/ { n++; next } length($0) > 0 { ok[n] = 1 } END { exit !(ok[1] && ok[2]) }' "$PAIR"; then
+        echo 1; return
+    fi
+    mafft --auto --quiet "$PAIR" > "$PALN"
     awk '
-    NR==FNR { if (/^>/) next; seq1 = seq1 $0; next }
-    /^>/ { next }
-    { seq2 = seq2 $0 }
+    /^>/ { n++; next }
+    { s[n] = s[n] toupper($0) }
     END {
-        len1 = length(seq1); len2 = length(seq2)
-        if (len1 == 0 || len2 == 0) { print 1.0; exit }
-        lendiff = (len1 > len2 ? len1 - len2 : len2 - len1)
-        if (lendiff > len1 * 0.1) { print 1.0; exit }
-        minlen = (len1 < len2 ? len1 : len2)
-        diff = 0
-        for (i = 1; i <= minlen; i++)
-            if (substr(seq1, i, 1) != substr(seq2, i, 1)) diff++
-        print diff / len1
-    }
-    ' "$1" "$2"
+        cols = 0; diff = 0
+        for (i = 1; i <= length(s[1]); i++) {
+            a = substr(s[1], i, 1); b = substr(s[2], i, 1)
+            if (a == "-" && b == "-") continue
+            cols++
+            if (a != b) diff++
+        }
+        print (cols ? diff / cols : 1)
+    }' "$PALN"
 }
 
 # .. Init ...................................................................
@@ -281,17 +289,22 @@ for ITER in $(seq 2 "$MAX_ITERS"); do
 
     compute_consensus "$WORKDIR/aln_${ITER}.fasta" "$WORKDIR/mini_${ITER}.fasta"
 
-    # Only add to master if pure random subsample (no anchors)
     if [ "$ANCHOR_N" -eq 0 ]; then
+        # Pure random round: add its mini-consensus to the master, realign the
+        # master, and compare the master consensus with the previous one.
         cat "$WORKDIR/mini_${ITER}.fasta" >> "$MASTER_RAW"
+        progress "Iter $ITER/$MAX_ITERS: aligning master..."
+        mafft --auto --quiet "$MASTER_RAW" > "$MASTER_ALN"
+        compute_consensus "$MASTER_ALN" "$CURR_CONS"
+        CHANGE=$(approx_distance "$PREV_CONS" "$CURR_CONS")
+    else
+        # Anchored round: its mini-consensus is NOT added to the master (that
+        # would feed the anchors back in). The master is therefore unchanged,
+        # so comparing master consensuses would give 0 by construction. The
+        # round's own consensus is compared with the best consensus so far.
+        cp "$WORKDIR/mini_${ITER}.fasta" "$CURR_CONS"
+        CHANGE=$(approx_distance "$BEST_CONS" "$CURR_CONS")
     fi
-
-    progress "Iter $ITER/$MAX_ITERS: aligning master ($ITER mini-consensuses)..."
-    mafft --auto --quiet "$MASTER_RAW" > "$MASTER_ALN"
-
-    compute_consensus "$MASTER_ALN" "$CURR_CONS"
-
-    CHANGE=$(approx_distance "$PREV_CONS" "$CURR_CONS")
 
     # Track best (most stable) consensus
     if [ "$(echo "$CHANGE < $BEST_CHANGE" | bc -l)" -eq 1 ]; then
