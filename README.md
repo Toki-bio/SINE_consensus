@@ -21,7 +21,7 @@ bash sine_consensus.sh [options] input.fasta
 | `-s THRESH` | 0.01 | Convergence threshold (Hamming distance) |
 | `-t PCT` | 50 | Base-call threshold: best base / ALL sequences ≥ t (gaps in denominator) |
 | `-c PCT` | 30 | Min coverage: non-gap / ALL sequences ≥ c to try a call |
-| `-a ITERS` | 3 | Anchor phase starts after this many iterations (`0` disables it) |
+| `-a ITERS` | 0 (off) | Anchor phase starts after this many iterations (`0` disables it) |
 | `-p PCT` | 50 | Anchor phase: max share of the subsample taken by copies of the best consensus so far |
 | `-k` | off | Keep intermediate files (trace, log) |
 
@@ -57,7 +57,7 @@ bash sine_pairwise_consensus.sh [options] input.fasta
 | `-N SIZE` | 100 | Bootstrap subsample size (Step 0) |
 | `-M ITERS` | 50 | Max bootstrap iterations (Step 0) |
 | `-S THRESH` | 0.01 | Bootstrap convergence threshold (Step 0) |
-| `-A ITERS` | 3 | Step 0 anchor phase starts after this many iterations (`0` disables it) |
+| `-A ITERS` | 0 (off) | Step 0 anchor phase starts after this many iterations (`0` disables it) |
 | `-P PCT` | 50 | Step 0 anchor phase: max anchor share of the subsample |
 | `-k` | off | Keep intermediate files (freq table, insertions, log) |
 

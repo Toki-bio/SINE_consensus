@@ -10,8 +10,8 @@
 #   -t PCT     Frequency threshold 0-100: base_count/total_seqs >= t to call (default: 50)
 #              Gaps are in the denominator — this is what suppresses ragged flanks.
 #   -c PCT     Min coverage 0-100: non_gap/total_seqs >= c to even try calling (default: 30)
-#   -a ITERS   Anchor phase: activate after this many iters without convergence (default: 3)
-#              Set to 0 to disable anchoring entirely.
+#   -a ITERS   Anchor phase: activate after this many iters without convergence (default: 0 = off)
+#              Off by default: at 50 % anchors the anchors alone reach the 50 % call threshold, so the round reproduces the best consensus and "converges" by construction. Use -p below the threshold if enabled.
 #   -p PCT     Anchor phase: max anchor fraction of subsample, 0-100 (default: 50)
 #              Anchors grow linearly from 0% to this value over subsequent iterations.
 #   -k         Keep intermediate files (trace alignment, log)
@@ -51,7 +51,7 @@ CONS_THRESH=50
 MIN_COVERAGE=30
 KEEP=0
 MIN_ITERS=5
-ANCHOR_AFTER=3      # iters before anchor phase kicks in
+ANCHOR_AFTER=0      # iters before anchor phase kicks in
 ANCHOR_MAX_PCT=50    # max anchor fraction (% of subsample)
 
 # .. Parse arguments ........................................................

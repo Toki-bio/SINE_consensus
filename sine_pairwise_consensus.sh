@@ -29,8 +29,8 @@
 #   -N SIZE    Subsample size per bootstrap iteration (default: 100)
 #   -M ITERS   Max bootstrap iterations (default: 50)
 #   -S THRESH  Bootstrap convergence threshold (default: 0.01)
-#   -A ITERS   Anchor phase: activate after this many iters without convergence (default: 3)
-#              Set to 0 to disable anchoring entirely.
+#   -A ITERS   Anchor phase: activate after this many iters without convergence (default: 0 = off)
+#              Off by default: at 50 % anchors the anchors alone reach the 50 % call threshold, so the round reproduces the best consensus and "converges" by construction. Use -p below the threshold if enabled.
 #   -P PCT     Anchor phase: max anchor fraction of subsample, 0-100 (default: 50)
 #
 # Output:
@@ -59,7 +59,7 @@ BOOT_STABILITY=0.01
 BOOT_MIN_ITERS=5
 BOOT_THRESH=50      # same rule and defaults as sine_consensus.sh (-t 50 -c 30)
 BOOT_MIN_COV=30
-ANCHOR_AFTER=3
+ANCHOR_AFTER=0
 ANCHOR_MAX_PCT=50
 
 # -- Usage ------------------------------------------------------------------
@@ -188,24 +188,30 @@ boot_consensus() {
     ' "$ALN" > "$CONS"
 }
 
-# -- Hamming distance -------------------------------------------------------
+# -- Change between two consensuses (same as sine_consensus.sh) -------------
+# Degap both, align them to each other (mafft), count differing columns
+# (substitution or indel) over the aligned length. Empty consensus -> 1.
 approx_distance() {
+    local PAIR="$WORKDIR/dist_pair.fasta" PALN="$WORKDIR/dist_pair.aln.fasta"
+    awk 'FNR==1 { f++ } /^>/ { print ">s" f; next } { gsub(/[-.]/, ""); print toupper($0) }' \
+        "$1" "$2" > "$PAIR"
+    if ! awk '/^>/ { n++; next } length($0) > 0 { ok[n] = 1 } END { exit !(ok[1] && ok[2]) }' "$PAIR"; then
+        echo 1; return
+    fi
+    mafft --auto --quiet "$PAIR" > "$PALN"
     awk '
-    NR==FNR { if (/^>/) next; seq1 = seq1 $0; next }
-    /^>/ { next }
-    { seq2 = seq2 $0 }
+    /^>/ { n++; next }
+    { s[n] = s[n] toupper($0) }
     END {
-        len1 = length(seq1); len2 = length(seq2)
-        if (len1 == 0 || len2 == 0) { print 1.0; exit }
-        lendiff = (len1 > len2 ? len1 - len2 : len2 - len1)
-        if (lendiff > len1 * 0.1) { print 1.0; exit }
-        minlen = (len1 < len2 ? len1 : len2)
-        diff = 0
-        for (i = 1; i <= minlen; i++)
-            if (substr(seq1, i, 1) != substr(seq2, i, 1)) diff++
-        print diff / len1
-    }
-    ' "$1" "$2"
+        cols = 0; diff = 0
+        for (i = 1; i <= length(s[1]); i++) {
+            a = substr(s[1], i, 1); b = substr(s[2], i, 1)
+            if (a == "-" && b == "-") continue
+            cols++
+            if (a != b) diff++
+        }
+        print (cols ? diff / cols : 1)
+    }' "$PALN"
 }
 
 # -- Generate or load reference ---------------------------------------------
@@ -292,17 +298,21 @@ else
 
         mafft --auto --quiet "$BSUB_FILE" > "$WORKDIR/boot_aln_${BITER}.fasta"
         boot_consensus "$WORKDIR/boot_aln_${BITER}.fasta" "$WORKDIR/boot_mini_${BITER}.fasta"
-        # Only add to master if pure random subsample (no anchors)
         if [ "$ANCHOR_N" -eq 0 ]; then
+            # Pure random round: add to the master, realign, compare master consensuses
             cat "$WORKDIR/boot_mini_${BITER}.fasta" >> "$MASTER_RAW"
             cp "$WORKDIR/boot_mini_${BITER}.fasta" "$WORKDIR/boot_mini_clean_${BITER}.fasta"
+            progress "Step 0 iter $BITER/$BOOT_MAX_ITERS: aligning master..."
+            mafft --auto --quiet "$MASTER_RAW" > "$MASTER_ALN"
+            boot_consensus "$MASTER_ALN" "$CURR_CONS"
+            CHANGE=$(approx_distance "$PREV_CONS" "$CURR_CONS")
+        else
+            # Anchored round: not added to the master (the master would not change,
+            # giving change 0 by construction); compare the round's own consensus
+            # with the best consensus so far
+            cp "$WORKDIR/boot_mini_${BITER}.fasta" "$CURR_CONS"
+            CHANGE=$(approx_distance "$BEST_CONS" "$CURR_CONS")
         fi
-
-        progress "Step 0 iter $BITER/$BOOT_MAX_ITERS: aligning master ($BITER mini-consensuses)..."
-        mafft --auto --quiet "$MASTER_RAW" > "$MASTER_ALN"
-        boot_consensus "$MASTER_ALN" "$CURR_CONS"
-
-        CHANGE=$(approx_distance "$PREV_CONS" "$CURR_CONS")
 
         # Track best consensus
         if [ "$(echo "$CHANGE < $BEST_CHANGE" | bc -l)" -eq 1 ]; then
